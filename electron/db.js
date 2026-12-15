@@ -1118,6 +1118,27 @@ function importAllJson(payload) {
   return getDashboardData();
 }
 
+const MAX_LOCAL_BACKUPS = 2;
+
+function pruneOldBackups(backupDir, keepCount = MAX_LOCAL_BACKUPS) {
+  if (!fs.existsSync(backupDir)) return;
+  const allBackups = fs.readdirSync(backupDir)
+    .filter((name) => /^os-(?:auto|manual|pre-restore)-.+\.db$/i.test(name))
+    .map((name) => {
+      const fullPath = path.join(backupDir, name);
+      return { name, fullPath, mtime: fs.statSync(fullPath).mtimeMs };
+    })
+    .sort((a, b) => b.mtime - a.mtime);
+
+  for (const old of allBackups.slice(keepCount)) {
+    try {
+      if (fs.existsSync(old.fullPath)) fs.unlinkSync(old.fullPath);
+    } catch {
+      // Ignore individual cleanup errors
+    }
+  }
+}
+
 async function backupDatabase(prefix = 'manual') {
   const database = initDatabase();
   const backupDir = path.join(app.getPath('userData'), 'backups');
@@ -1125,13 +1146,7 @@ async function backupDatabase(prefix = 'manual') {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const dest = path.join(backupDir, `os-${prefix}-${stamp}.db`);
   await database.backup(dest);
-  if (prefix === 'auto') {
-    const autoBackups = fs.readdirSync(backupDir)
-      .filter((name) => /^os-auto-.+\.db$/i.test(name))
-      .map((name) => ({ name, mtime: fs.statSync(path.join(backupDir, name)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-    autoBackups.slice(7).forEach(({ name }) => fs.unlinkSync(path.join(backupDir, name)));
-  }
+  pruneOldBackups(backupDir, MAX_LOCAL_BACKUPS);
   const stat = fs.statSync(dest);
   return { path: dest, timestamp: nowIso(), size: stat.size };
 }
@@ -1139,6 +1154,7 @@ async function backupDatabase(prefix = 'manual') {
 function listBackups() {
   const backupDir = path.join(app.getPath('userData'), 'backups');
   if (!fs.existsSync(backupDir)) return [];
+  pruneOldBackups(backupDir, MAX_LOCAL_BACKUPS);
   return fs.readdirSync(backupDir)
     .filter((name) => /^os-(?:auto|manual|pre-restore)-.+\.db$/i.test(name))
     .map((name) => {
@@ -1151,7 +1167,7 @@ function listBackups() {
       };
     })
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    .slice(0, 20);
+    .slice(0, MAX_LOCAL_BACKUPS);
 }
 
 async function restoreBackup(name) {
@@ -1164,11 +1180,11 @@ async function restoreBackup(name) {
     throw new Error('Selected backup was not found');
   }
 
-  await backupDatabase('pre-restore');
   const destination = dbPath || path.join(app.getPath('userData'), 'operating-system.db');
   const staged = `${destination}.restore-${process.pid}`;
   const previous = `${destination}.restore-previous-${process.pid}`;
   fs.copyFileSync(source, staged);
+  await backupDatabase('pre-restore');
   closeDatabase();
   for (const suffix of ['-wal', '-shm']) {
     const sidecar = `${destination}${suffix}`;

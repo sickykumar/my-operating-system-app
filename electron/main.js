@@ -455,7 +455,7 @@ async function runVerificationDatabaseChecks() {
     await new Promise((resolve) => setTimeout(resolve, 2));
   }
   const rotatedAutoBackups = db.listBackups().filter((entry) => entry.name.startsWith('os-auto-'));
-  const autoBackupRotationWorks = rotatedAutoBackups.length === 7;
+  const autoBackupRotationWorks = rotatedAutoBackups.length === 2;
   if (rotatedAutoBackups[0]) {
     db.initDatabase().prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('phase4_verify_latest_auto_backup', ?)")
       .run(rotatedAutoBackups[0].name);
