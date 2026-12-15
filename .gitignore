@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build & Release Outputs
+dist/
+release/
+out/
+
+# Local Databases & Backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+backups/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Logs & Diagnostics
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
