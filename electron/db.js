@@ -1,6 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const aiGateway = require('./aiGateway');
 const { app } = require('electron');
 const Database = require('better-sqlite3');
 
@@ -344,6 +345,68 @@ function runMigrations(database) {
     migrateToV5();
   }
 
+  if (currentVersion < 6) {
+    const migrateToV6 = database.transaction(() => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS code_snippets (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          language TEXT NOT NULL DEFAULT 'javascript',
+          code TEXT NOT NULL DEFAULT '',
+          pinned INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_code_snippets_updated
+          ON code_snippets(pinned DESC, updated_at DESC);
+      `);
+      database.prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (6, ?)').run(nowIso());
+    });
+    migrateToV6();
+  }
+
+  if (currentVersion < 7) {
+    const migrateToV7 = database.transaction(() => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS vault_archives (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          format TEXT NOT NULL DEFAULT 'zip',
+          file_count INTEGER NOT NULL DEFAULT 0,
+          skipped_count INTEGER NOT NULL DEFAULT 0,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          encrypted INTEGER NOT NULL DEFAULT 0,
+          archive_path TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_vault_archives_created
+          ON vault_archives(created_at DESC);
+      `);
+      database.prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (7, ?)').run(nowIso());
+    });
+    migrateToV7();
+  }
+
+  if (currentVersion < 8) {
+    const migrateToV8 = database.transaction(() => {
+      database.exec(`
+        CREATE TABLE IF NOT EXISTS screen_time_daily (
+          date TEXT NOT NULL,
+          app_name TEXT NOT NULL,
+          category TEXT NOT NULL DEFAULT 'Other',
+          seconds INTEGER NOT NULL DEFAULT 0,
+          last_title TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (date, app_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_screen_time_date
+          ON screen_time_daily(date DESC, seconds DESC);
+      `);
+      database.prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (8, ?)').run(nowIso());
+    });
+    migrateToV8();
+  }
+
   // Ensure default memory categories exist
   const catRow = database.prepare("SELECT value FROM settings WHERE key = 'memory_categories'").get();
   if (!catRow) {
@@ -428,7 +491,7 @@ function getDashboardData() {
     FROM vault_items v
     LEFT JOIN website_usage u ON u.vault_item_id = v.id
     ORDER BY COALESCE(u.launch_count, 0) DESC, v.created_at DESC
-    LIMIT 120
+    LIMIT 10000
   `).all();
   const tags = database.prepare('SELECT name FROM tags ORDER BY name ASC LIMIT 100').all().map((t) => t.name);
   const memoryCategories = getSettingJson(database, 'memory_categories', DEFAULT_MEMORY_CATEGORIES);
@@ -992,18 +1055,182 @@ function deleteReminder(id) {
   return getDashboardData();
 }
 
+function getVaultFilesRoot() {
+  try {
+    const database = initDatabase();
+    const row = database.prepare("SELECT value FROM settings WHERE key = 'vault_storage_dir'").get();
+    if (row?.value && String(row.value).trim()) {
+      return path.resolve(String(row.value).trim());
+    }
+  } catch {
+    // Fallback to userData
+  }
+  return path.join(app.getPath('userData'), 'vault-files');
+}
+
+function getVaultStorageInfo() {
+  const storagePath = getVaultFilesRoot();
+  let totalBytes = 0;
+  let fileCount = 0;
+  const walkSize = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isDirectory()) walkSize(full);
+        else if (st.isFile()) {
+          totalBytes += st.size;
+          fileCount += 1;
+        }
+      } catch {
+        // Ignore stat error
+      }
+    }
+  };
+  walkSize(storagePath);
+  return { storagePath, totalBytes, fileCount };
+}
+
+function moveVaultStoragePath(newDir) {
+  const database = initDatabase();
+  const oldRoot = path.resolve(getVaultFilesRoot());
+  const nextRoot = path.resolve(String(newDir || '').trim());
+  if (!nextRoot) throw new Error('Invalid storage folder.');
+  if (oldRoot === nextRoot) {
+    return { ...getVaultStorageInfo(), dashboard: getDashboardData() };
+  }
+
+  fs.mkdirSync(nextRoot, { recursive: true });
+  const rows = database.prepare("SELECT id, url_or_path FROM vault_items WHERE item_type != 'link'").all();
+
+  const updateStmt = database.prepare('UPDATE vault_items SET url_or_path = ?, updated_at = ? WHERE id = ?');
+  const ts = nowIso();
+
+  database.transaction(() => {
+    for (const row of rows) {
+      if (!row.url_or_path) continue;
+      const absOld = path.resolve(row.url_or_path);
+      if (absOld.startsWith(oldRoot + path.sep) && fs.existsSync(absOld)) {
+        const rel = path.relative(oldRoot, absOld);
+        const absNew = path.join(nextRoot, rel);
+        fs.mkdirSync(path.dirname(absNew), { recursive: true });
+        fs.copyFileSync(absOld, absNew);
+        fs.unlinkSync(absOld);
+        updateStmt.run(absNew, ts, row.id);
+      }
+    }
+    database
+      .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('vault_storage_dir', ?)")
+      .run(nextRoot);
+  })();
+
+  return {
+    ...getVaultStorageInfo(),
+    dashboard: getDashboardData(),
+  };
+}
+
+function copyToInternalVaultStorage(sourcePath, category = 'Document') {
+  const clean = String(sourcePath || '').trim();
+  if (!clean || !fs.existsSync(clean)) return clean;
+  const vaultRoot = getVaultFilesRoot();
+  const resolvedSource = path.resolve(clean);
+  if (resolvedSource.startsWith(path.resolve(vaultRoot) + path.sep)) {
+    return resolvedSource;
+  }
+  const safeCat = String(category || 'Document').replace(/[^a-z0-9-_ ]+/gi, '_').trim() || 'Document';
+  const targetDir = path.join(vaultRoot, safeCat);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const destPath = path.join(targetDir, `${uuid()}-${path.basename(resolvedSource)}`);
+  fs.copyFileSync(resolvedSource, destPath);
+  return destPath;
+}
+
+function removeInternalVaultFile(storedPath) {
+  if (!storedPath) return;
+  const vaultRoot = path.resolve(getVaultFilesRoot());
+  const resolved = path.resolve(String(storedPath));
+  if (resolved.startsWith(vaultRoot + path.sep) && fs.existsSync(resolved)) {
+    try {
+      fs.unlinkSync(resolved);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
 function createVaultItem(payload) {
   const database = initDatabase();
   const ts = nowIso();
+  const itemType = payload.itemType || 'link';
+  const category = payload.category || 'Resource';
+  let urlOrPath = payload.urlOrPath || '';
+  if (itemType !== 'link' && urlOrPath && fs.existsSync(urlOrPath)) {
+    urlOrPath = copyToInternalVaultStorage(urlOrPath, category);
+  }
   database
     .prepare('INSERT INTO vault_items (id, title, item_type, url_or_path, category, description, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(uuid(), payload.title, payload.itemType || 'link', payload.urlOrPath || '', payload.category || 'Resource', payload.description || '', payload.projectId || null, ts, ts);
+    .run(uuid(), payload.title, itemType, urlOrPath, category, payload.description || '', payload.projectId || null, ts, ts);
   return getDashboardData();
+}
+
+function importVaultFiles(files = []) {
+  const database = initDatabase();
+  const ts = nowIso();
+  let addedCount = 0;
+  let duplicateCount = 0;
+
+  const existingStmt = database.prepare("SELECT 1 FROM vault_items WHERE category = ? AND description = ? AND item_type != 'link' LIMIT 1");
+  const insertStmt = database.prepare(
+    'INSERT INTO vault_items (id, title, item_type, url_or_path, category, description, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+
+  database.transaction(() => {
+    for (const file of files) {
+      if (!file?.absPath) continue;
+      const title = path.basename(file.absPath);
+      const parts = String(file.relPath || '').split(/[\\/]/).filter(Boolean);
+      const category = parts.length > 1 ? parts[0] : 'Document';
+      const relDesc = file.relPath || title;
+      if (existingStmt.get(category, relDesc)) {
+        duplicateCount += 1;
+        continue;
+      }
+      const internalPath = copyToInternalVaultStorage(file.absPath, category);
+      insertStmt.run(uuid(), title, 'file', internalPath, category, relDesc, null, ts, ts);
+      addedCount += 1;
+    }
+  })();
+
+  return {
+    dashboard: getDashboardData(),
+    addedCount,
+    duplicateCount,
+  };
 }
 
 function deleteVaultItem(id) {
   const database = initDatabase();
+  const row = database.prepare("SELECT item_type, url_or_path FROM vault_items WHERE id = ?").get(id);
+  if (row && row.item_type !== 'link') {
+    removeInternalVaultFile(row.url_or_path);
+  }
   database.prepare('DELETE FROM vault_items WHERE id = ?').run(id);
+  return getDashboardData();
+}
+
+function deleteVaultFolder(category) {
+  const database = initDatabase();
+  const rows = database
+    .prepare("SELECT id, url_or_path FROM vault_items WHERE category = ? AND item_type != 'link'")
+    .all(category);
+  database.transaction(() => {
+    for (const row of rows) {
+      removeInternalVaultFile(row.url_or_path);
+    }
+    database.prepare("DELETE FROM vault_items WHERE category = ? AND item_type != 'link'").run(category);
+  })();
   return getDashboardData();
 }
 
@@ -1236,6 +1463,339 @@ function saveTodayProgress(pct) {
   return clamped;
 }
 
+function listCodeSnippets() {
+  const database = initDatabase();
+  return database
+    .prepare('SELECT id, title, language, code, pinned, created_at, updated_at FROM code_snippets ORDER BY pinned DESC, updated_at DESC')
+    .all()
+    .map((row) => ({ ...row, pinned: Boolean(row.pinned) }));
+}
+
+function createCodeSnippet(payload) {
+  const database = initDatabase();
+  const id = uuid();
+  const ts = nowIso();
+  database
+    .prepare('INSERT INTO code_snippets (id, title, language, code, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(
+      id,
+      String(payload.title || 'Untitled').trim(),
+      String(payload.language || 'javascript').trim(),
+      String(payload.code ?? ''),
+      payload.pinned ? 1 : 0,
+      ts,
+      ts
+    );
+  return listCodeSnippets();
+}
+
+function updateCodeSnippet(payload) {
+  const database = initDatabase();
+  const ts = nowIso();
+  database
+    .prepare('UPDATE code_snippets SET title = ?, language = ?, code = ?, pinned = ?, updated_at = ? WHERE id = ?')
+    .run(
+      String(payload.title || 'Untitled').trim(),
+      String(payload.language || 'javascript').trim(),
+      String(payload.code ?? ''),
+      payload.pinned ? 1 : 0,
+      ts,
+      payload.id
+    );
+  return listCodeSnippets();
+}
+
+function togglePinCodeSnippet(id) {
+  const database = initDatabase();
+  database
+    .prepare('UPDATE code_snippets SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END, updated_at = ? WHERE id = ?')
+    .run(nowIso(), id);
+  return listCodeSnippets();
+}
+
+function deleteCodeSnippet(id) {
+  const database = initDatabase();
+  database.prepare('DELETE FROM code_snippets WHERE id = ?').run(id);
+  return listCodeSnippets();
+}
+
+function listVaultArchives() {
+  const database = initDatabase();
+  return database
+    .prepare('SELECT id, title, format, file_count, skipped_count, size_bytes, encrypted, archive_path, created_at FROM vault_archives ORDER BY created_at DESC')
+    .all()
+    .map((row) => ({ ...row, encrypted: Boolean(row.encrypted) }));
+}
+
+function createVaultArchiveRecord(payload) {
+  const database = initDatabase();
+  const id = uuid();
+  const ts = nowIso();
+  database
+    .prepare(
+      'INSERT INTO vault_archives (id, title, format, file_count, skipped_count, size_bytes, encrypted, archive_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    )
+    .run(
+      id,
+      String(payload.title || 'Project Archive').trim(),
+      payload.format || 'zip',
+      Number(payload.fileCount || 0),
+      Number(payload.skippedCount || 0),
+      Number(payload.sizeBytes || 0),
+      payload.encrypted ? 1 : 0,
+      payload.archivePath,
+      ts
+    );
+  return listVaultArchives();
+}
+
+function getVaultArchiveById(id) {
+  const database = initDatabase();
+  return database.prepare('SELECT * FROM vault_archives WHERE id = ?').get(id) || null;
+}
+
+function deleteVaultArchiveRecord(id) {
+  const database = initDatabase();
+  const row = getVaultArchiveById(id);
+  if (row?.archive_path && fs.existsSync(row.archive_path)) {
+    try {
+      fs.unlinkSync(row.archive_path);
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+  database.prepare('DELETE FROM vault_archives WHERE id = ?').run(id);
+  return listVaultArchives();
+}
+
+function getVaultSecuritySettings() {
+  const database = initDatabase();
+  const lockRow = database.prepare("SELECT value FROM settings WHERE key = 'vault_lock_enabled'").get();
+  const pinRow = database.prepare("SELECT value FROM settings WHERE key = 'vault_pin_hash'").get();
+  const apiPassRow = database.prepare("SELECT value FROM settings WHERE key = 'vault_api_passphrase_hash'").get();
+  return {
+    lockEnabled: lockRow ? lockRow.value !== 'false' : true,
+    hasPin: Boolean(pinRow?.value),
+    hasApiPassphrase: Boolean(apiPassRow?.value),
+  };
+}
+
+function saveVaultSecuritySettings({ lockEnabled }) {
+  const database = initDatabase();
+  database
+    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('vault_lock_enabled', ?)")
+    .run(lockEnabled ? 'true' : 'false');
+  return getVaultSecuritySettings();
+}
+
+function getVaultPinHash() {
+  const database = initDatabase();
+  return database.prepare("SELECT value FROM settings WHERE key = 'vault_pin_hash'").get()?.value || null;
+}
+
+function saveVaultPinHash(pinHash) {
+  const database = initDatabase();
+  database
+    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('vault_pin_hash', ?)")
+    .run(pinHash);
+  return getVaultSecuritySettings();
+}
+
+function getVaultApiPassphraseHash() {
+  const database = initDatabase();
+  return database.prepare("SELECT value FROM settings WHERE key = 'vault_api_passphrase_hash'").get()?.value || null;
+}
+
+function saveVaultApiPassphraseHash(passHash) {
+  const database = initDatabase();
+  database
+    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('vault_api_passphrase_hash', ?)")
+    .run(passHash);
+  return getVaultSecuritySettings();
+}
+
+function getLocalAiConfig() {
+  const database = initDatabase();
+  return getSettingJson(database, 'local_ai_config', {
+    provider: 'ollama',
+    baseUrl: 'http://127.0.0.1:11434',
+    model: 'llama3.2',
+  });
+}
+
+function saveLocalAiConfig(config) {
+  const database = initDatabase();
+  const next = {
+    provider: config?.provider === 'lmstudio' ? 'lmstudio' : 'ollama',
+    baseUrl: String(config?.baseUrl || 'http://127.0.0.1:11434').trim().replace(/\/+$/, ''),
+    model: String(config?.model || '').trim(),
+  };
+  database.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('local_ai_config', ?)").run(JSON.stringify(next));
+  return next;
+}
+
+function getScreenTimeEnabled() {
+  const database = initDatabase();
+  const row = database.prepare("SELECT value FROM settings WHERE key = 'screen_time_enabled'").get();
+  return row ? row.value !== 'false' : true;
+}
+
+function setScreenTimeEnabled(enabled) {
+  const database = initDatabase();
+  database.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('screen_time_enabled', ?)").run(enabled ? 'true' : 'false');
+  return Boolean(enabled);
+}
+
+function recordScreenTime({ date, appName, category, seconds, lastTitle }) {
+  if (!appName || !seconds) return;
+  const database = initDatabase();
+  database
+    .prepare(`
+      INSERT INTO screen_time_daily (date, app_name, category, seconds, last_title, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(date, app_name) DO UPDATE SET
+        seconds = seconds + excluded.seconds,
+        category = excluded.category,
+        last_title = excluded.last_title,
+        updated_at = excluded.updated_at
+    `)
+    .run(date, appName, category || 'Other', seconds, String(lastTitle || '').slice(0, 200), nowIso());
+}
+
+function getScreenTimeStats(days = 7) {
+  const database = initDatabase();
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const todayApps = database
+    .prepare('SELECT app_name, category, seconds, last_title FROM screen_time_daily WHERE date = ? ORDER BY seconds DESC LIMIT 30')
+    .all(today);
+
+  const since = new Date(now);
+  since.setDate(since.getDate() - Math.max(1, days - 1));
+  const sinceStr = `${since.getFullYear()}-${String(since.getMonth() + 1).padStart(2, '0')}-${String(since.getDate()).padStart(2, '0')}`;
+  const dailyTotals = database
+    .prepare('SELECT date, SUM(seconds) AS total_seconds FROM screen_time_daily WHERE date >= ? GROUP BY date ORDER BY date ASC')
+    .all(sinceStr);
+
+  return {
+    enabled: getScreenTimeEnabled(),
+    today,
+    todayApps,
+    dailyTotals,
+  };
+}
+
+function getRawAiProfiles() {
+  const database = initDatabase();
+  const row = database.prepare("SELECT value FROM settings WHERE key = 'ai_api_profiles'").get();
+  return aiGateway.decryptProfiles(row?.value);
+}
+
+function saveRawAiProfiles(profiles) {
+  const database = initDatabase();
+  const encoded = aiGateway.encryptProfiles(profiles);
+  database.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_api_profiles', ?)").run(encoded);
+}
+
+function listAiProfiles() {
+  return getRawAiProfiles().map((p) => ({
+    id: p.id,
+    name: p.name,
+    type: p.type,
+    baseUrl: p.baseUrl,
+    model: p.model,
+    enabled: p.enabled !== false,
+    hasKey: Boolean(p.apiKey),
+    apiKeyMasked: aiGateway.maskKey(p.apiKey),
+  }));
+}
+
+function saveAiProfile(payload) {
+  const profiles = getRawAiProfiles();
+  const existingIdx = payload.id ? profiles.findIndex((p) => p.id === payload.id) : -1;
+  if (existingIdx >= 0) {
+    const prev = profiles[existingIdx];
+    profiles[existingIdx] = {
+      ...prev,
+      name: String(payload.name || prev.name).trim(),
+      type: payload.type === 'gemini' ? 'gemini' : 'openai-compatible',
+      baseUrl: String(payload.baseUrl || prev.baseUrl).trim(),
+      model: String(payload.model || prev.model).trim(),
+      apiKey: payload.apiKey !== undefined && String(payload.apiKey).trim() !== ''
+        ? String(payload.apiKey).trim()
+        : prev.apiKey,
+      enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : prev.enabled !== false,
+    };
+  } else {
+    profiles.push({
+      id: uuid(),
+      name: String(payload.name || 'Custom API').trim(),
+      type: payload.type === 'gemini' ? 'gemini' : 'openai-compatible',
+      baseUrl: String(payload.baseUrl || '').trim(),
+      model: String(payload.model || '').trim(),
+      apiKey: String(payload.apiKey || '').trim(),
+      enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : true,
+    });
+  }
+  saveRawAiProfiles(profiles);
+  return listAiProfiles();
+}
+
+function deleteAiProfile(id) {
+  const next = getRawAiProfiles().filter((p) => p.id !== id);
+  saveRawAiProfiles(next);
+  return listAiProfiles();
+}
+
+function moveAiProfile(id, direction) {
+  const profiles = getRawAiProfiles();
+  const idx = profiles.findIndex((p) => p.id === id);
+  if (idx < 0) return listAiProfiles();
+  const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+  if (targetIdx < 0 || targetIdx >= profiles.length) return listAiProfiles();
+  const [item] = profiles.splice(idx, 1);
+  profiles.splice(targetIdx, 0, item);
+  saveRawAiProfiles(profiles);
+  return listAiProfiles();
+}
+
+function getAppLockSettings() {
+  const database = initDatabase();
+  const row = database.prepare("SELECT value FROM settings WHERE key = 'app_lock_enabled'").get();
+  const pinRow = database.prepare("SELECT value FROM settings WHERE key = 'app_lock_pin_hash'").get();
+  return {
+    enabled: row ? row.value === 'true' : false,
+    hasPin: Boolean(pinRow?.value),
+  };
+}
+
+function saveAppLockSettings({ enabled }) {
+  const database = initDatabase();
+  database
+    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app_lock_enabled', ?)")
+    .run(enabled ? 'true' : 'false');
+  return getAppLockSettings();
+}
+
+function getAppLockPinHash() {
+  const database = initDatabase();
+  return database.prepare("SELECT value FROM settings WHERE key = 'app_lock_pin_hash'").get()?.value || null;
+}
+
+function saveAppLockPinHash(pinHash) {
+  const database = initDatabase();
+  database
+    .prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('app_lock_pin_hash', ?)")
+    .run(pinHash);
+  return getAppLockSettings();
+}
+
+function clearScreenTime() {
+  const database = initDatabase();
+  database.prepare('DELETE FROM screen_time_daily').run();
+  return getScreenTimeStats(7);
+}
+
 module.exports = {
   initDatabase,
   getDashboardData,
@@ -1287,7 +1847,11 @@ module.exports = {
   snoozeReminder,
   deleteReminder,
   createVaultItem,
+  importVaultFiles,
   deleteVaultItem,
+  deleteVaultFolder,
+  getVaultStorageInfo,
+  moveVaultStoragePath,
   getVaultItemById,
   recordWebsiteLaunch,
   listVaultSecrets,
@@ -1304,5 +1868,36 @@ module.exports = {
   saveMusicPrefs,
   getTodayProgress,
   saveTodayProgress,
+  listCodeSnippets,
+  createCodeSnippet,
+  updateCodeSnippet,
+  togglePinCodeSnippet,
+  deleteCodeSnippet,
+  listVaultArchives,
+  createVaultArchiveRecord,
+  getVaultArchiveById,
+  deleteVaultArchiveRecord,
+  getVaultSecuritySettings,
+  saveVaultSecuritySettings,
+  getVaultPinHash,
+  saveVaultPinHash,
+  getVaultApiPassphraseHash,
+  saveVaultApiPassphraseHash,
+  getLocalAiConfig,
+  saveLocalAiConfig,
+  getRawAiProfiles,
+  listAiProfiles,
+  saveAiProfile,
+  deleteAiProfile,
+  moveAiProfile,
+  getScreenTimeEnabled,
+  setScreenTimeEnabled,
+  recordScreenTime,
+  getScreenTimeStats,
+  clearScreenTime,
+  getAppLockSettings,
+  saveAppLockSettings,
+  getAppLockPinHash,
+  saveAppLockPinHash,
   closeDatabase,
 };

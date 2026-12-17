@@ -15,7 +15,9 @@ const {
   Tray,
   Menu,
   globalShortcut,
+  net,
 } = require('electron');
+const { pathToFileURL } = require('url');
 const db = require('./db');
 const validators = require('./validators');
 const systemMonitor = require('./systemMonitor');
@@ -23,6 +25,12 @@ const storageManager = require('./storageManager');
 const biosInfo = require('./biosInfo');
 const appLauncher = require('./appLauncher');
 const updater = require('./updater');
+const windowsHello = require('./windowsHello');
+const vaultArchives = require('./vaultArchives');
+const localAi = require('./localAi');
+const aiGateway = require('./aiGateway');
+const fileTools = require('./fileTools');
+const screenTime = require('./screenTime');
 
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.flac', '.m4a', '.aac', '.webm']);
 const STORAGE_ALERT_INTERVAL_MS = 30 * 60 * 1000;
@@ -1261,12 +1269,333 @@ function registerIpcHandlers() {
       return [];
     }
   });
+
+  ipcMain.handle('db:listCodeSnippets', () => db.listCodeSnippets());
+  ipcMain.handle('db:createCodeSnippet', validated(validators.codeSnippetCreateSchema, (p) => db.createCodeSnippet(p)));
+  ipcMain.handle('db:updateCodeSnippet', validated(validators.codeSnippetUpdateSchema, (p) => db.updateCodeSnippet(p)));
+  ipcMain.handle('db:togglePinCodeSnippet', validated(validators.idSchema, (id) => db.togglePinCodeSnippet(id)));
+  ipcMain.handle('db:deleteCodeSnippet', validated(validators.idSchema, (id) => db.deleteCodeSnippet(id)));
+  ipcMain.handle('system:readClipboard', () => clipboard.readText());
+  ipcMain.handle('system:writeClipboard', (_event, text) => {
+    clipboard.writeText(String(text ?? ''));
+    return true;
+  });
+
+  // Vault Windows Hello & PIN Security
+  ipcMain.handle('vault:security:getStatus', async () => {
+    const settings = db.getVaultSecuritySettings();
+    const hello = await windowsHello.checkAvailability();
+    return {
+      ...settings,
+      windowsHelloAvailable: hello.available,
+      windowsHelloStatus: hello.status,
+    };
+  });
+
+  ipcMain.handle('vault:security:unlockWindowsHello', async () => {
+    return windowsHello.requestVerification('Unlock Operating System Personal Vault');
+  });
+
+  ipcMain.handle('vault:security:setPin', validated(validators.vaultPinSchema, (pin) => {
+    const hash = windowsHello.hashPin(pin);
+    return db.saveVaultPinHash(hash);
+  }));
+
+  ipcMain.handle('vault:security:verifyPin', validated(validators.vaultPinSchema, (pin) => {
+    const stored = db.getVaultPinHash();
+    return { verified: windowsHello.verifyPinHash(pin, stored) };
+  }));
+
+  ipcMain.handle('vault:security:setApiPassphrase', validated(validators.vaultApiPassphraseSchema, (pass) => {
+    const hash = windowsHello.hashPin(pass);
+    return db.saveVaultApiPassphraseHash(hash);
+  }));
+
+  ipcMain.handle('vault:security:verifyApiPassphrase', validated(validators.vaultApiPassphraseSchema, (pass) => {
+    const stored = db.getVaultApiPassphraseHash();
+    return { verified: windowsHello.verifyPinHash(pass, stored) };
+  }));
+
+  ipcMain.handle('vault:security:saveSettings', validated(validators.vaultSecuritySettingsSchema, (payload) => {
+    return db.saveVaultSecuritySettings(payload);
+  }));
+
+  // Vault Project Code Archives
+  ipcMain.handle('vault:archives:list', () => db.listVaultArchives());
+
+  ipcMain.handle('vault:archives:pickFolder', async () => {
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: 'Select Project Folder to Archive',
+      properties: ['openDirectory', 'multiSelections'],
+    });
+    return canceled ? [] : filePaths;
+  });
+
+  ipcMain.handle('vault:archives:pickFiles', async () => {
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: 'Select Code Files to Archive',
+      properties: ['openFile', 'multiSelections'],
+    });
+    return canceled ? [] : filePaths;
+  });
+
+  ipcMain.handle('vault:archives:create', validated(validators.vaultArchiveCreateSchema, async (payload) => {
+    const result = await vaultArchives.createVaultArchive(payload);
+    return db.createVaultArchiveRecord({
+      title: payload.title,
+      format: payload.format,
+      ...result,
+    });
+  }));
+
+  ipcMain.handle('vault:archives:extract', validated(validators.idSchema, async (id) => {
+    const row = db.getVaultArchiveById(id);
+    if (!row) throw new Error('Archive not found.');
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: 'Select Destination Folder to Extract Project',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (canceled || !filePaths?.[0]) return { canceled: true };
+    const destDir = await vaultArchives.extractVaultArchive(row, filePaths[0]);
+    return { canceled: false, destDir };
+  }));
+
+  ipcMain.handle('vault:archives:export', validated(validators.idSchema, async (id) => {
+    const row = db.getVaultArchiveById(id);
+    if (!row || !fs.existsSync(row.archive_path)) throw new Error('Archive file not found.');
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePath } = await dialog.showSaveDialog(win, {
+      title: 'Save Archive Copy',
+      defaultPath: path.basename(row.archive_path),
+    });
+    if (canceled || !filePath) return { canceled: true };
+    fs.copyFileSync(row.archive_path, filePath);
+    return { canceled: false, filePath };
+  }));
+
+  ipcMain.handle('vault:archives:delete', validated(validators.idSchema, (id) => {
+    return db.deleteVaultArchiveRecord(id);
+  }));
+
+  ipcMain.handle('db:importVaultPaths', validated(validators.vaultImportPathsSchema, (sourcePaths) => {
+    const { files, skippedCount } = vaultArchives.collectFilesFromSources(sourcePaths, true, true);
+    const result = db.importVaultFiles(files);
+    return {
+      ...result,
+      skippedCount,
+    };
+  }));
+
+  ipcMain.handle('db:deleteVaultFolder', validated(validators.vaultFolderNameSchema, (folderName) => {
+    return db.deleteVaultFolder(folderName);
+  }));
+
+  ipcMain.handle('vault:storage:getInfo', () => db.getVaultStorageInfo());
+
+  ipcMain.handle('vault:storage:chooseFolder', async () => {
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: 'Choose Vault Storage Folder (e.g. D:\\VaultFiles)',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (canceled || !filePaths?.[0]) return { canceled: true };
+    const chosen = path.join(filePaths[0], 'OperatingSystemVault');
+    const result = db.moveVaultStoragePath(chosen);
+    return { canceled: false, ...result };
+  });
+
+  ipcMain.handle('system:revealFile', (_event, filePath) => {
+    const clean = String(filePath || '').trim();
+    if (!clean || !fs.existsSync(clean)) throw new Error('File not found on disk.');
+    shell.showItemInFolder(clean);
+    return true;
+  });
+
+  ipcMain.handle('system:saveFileCopy', async (_event, filePath) => {
+    const clean = String(filePath || '').trim();
+    if (!clean || !fs.existsSync(clean)) throw new Error('File not found on disk.');
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePath: destPath } = await dialog.showSaveDialog(win, {
+      title: 'Share / Save File Copy',
+      defaultPath: path.basename(clean),
+    });
+    if (canceled || !destPath) return { canceled: true };
+    fs.copyFileSync(clean, destPath);
+    return { canceled: false, filePath: destPath };
+  });
+
+  ipcMain.handle('vault:shareFolderZip', async (_event, payload) => {
+    const folderName = String(payload?.folderName || 'vault-folder').trim();
+    const filePaths = Array.isArray(payload?.filePaths) ? payload.filePaths.filter((p) => p && fs.existsSync(p)) : [];
+    if (filePaths.length === 0) throw new Error('No existing files found in this folder to share.');
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const safeName = folderName.replace(/[^a-z0-9-_ ]+/gi, '-').trim() || 'vault-folder';
+    const { canceled, filePath: destPath } = await dialog.showSaveDialog(win, {
+      title: `Share "${folderName}" as ZIP`,
+      defaultPath: `${safeName}.zip`,
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
+    });
+    if (canceled || !destPath) return { canceled: true };
+    const created = await vaultArchives.createVaultArchive({
+      title: folderName,
+      sourcePaths: filePaths,
+      format: 'zip',
+      respectGitignore: true,
+      excludeNodeModules: true,
+    });
+    fs.copyFileSync(created.archivePath, destPath);
+    if (fs.existsSync(created.archivePath)) fs.unlinkSync(created.archivePath);
+    shell.showItemInFolder(destPath);
+    return { canceled: false, filePath: destPath };
+  });
+
+  ipcMain.handle('system:shareTarget', async (_event, payload) => {
+    const channel = String(payload?.channel || 'whatsapp');
+    const title = String(payload?.title || 'Shared from Operating System').trim();
+    const urlOrPath = String(payload?.urlOrPath || '').trim();
+    const filePaths = Array.isArray(payload?.filePaths)
+      ? payload.filePaths.filter((p) => p && fs.existsSync(p))
+      : urlOrPath && fs.existsSync(urlOrPath)
+        ? [urlOrPath]
+        : [];
+    const isWebLink = /^https?:\/\//i.test(urlOrPath);
+
+    let fileToCopy = null;
+    if (filePaths.length === 1 && !fs.lstatSync(filePaths[0]).isDirectory()) {
+      fileToCopy = filePaths[0];
+    } else if (filePaths.length > 0) {
+      const created = await vaultArchives.createVaultArchive({
+        title,
+        sourcePaths: filePaths,
+        format: 'zip',
+        respectGitignore: true,
+        excludeNodeModules: true,
+      });
+      fileToCopy = created.archivePath;
+    }
+
+    if (fileToCopy && ['whatsapp', 'email', 'gmail', 'telegram', 'copy-file'].includes(channel)) {
+      await new Promise((resolve) => {
+        const safePath = fileToCopy.replace(/'/g, "''");
+        const ps = `Set-Clipboard -Path '${safePath}'`;
+        const encoded = Buffer.from(ps, 'utf16le').toString('base64');
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { windowsHide: true, timeout: 10_000 }, () => resolve());
+      });
+    } else if (isWebLink && channel === 'copy-file') {
+      clipboard.writeText(urlOrPath);
+    }
+
+    const shareText = isWebLink
+      ? `${title}\n${urlOrPath}`
+      : `${title}${fileToCopy ? ' (File copied to clipboard — press Ctrl+V to paste/attach)' : ''}`;
+
+    if (channel === 'whatsapp') {
+      await shell.openExternal(`https://wa.me/?text=${encodeURIComponent(shareText)}`);
+    } else if (channel === 'email') {
+      await shell.openExternal(`mailto:?subject=${encodeURIComponent(title)}&body=${encodeURIComponent(shareText)}`);
+    } else if (channel === 'gmail') {
+      await shell.openExternal(`https://mail.google.com/mail/?view=cm&fs=1&su=${encodeURIComponent(title)}&body=${encodeURIComponent(shareText)}`);
+    } else if (channel === 'telegram') {
+      await shell.openExternal(`https://t.me/share/url?url=${encodeURIComponent(isWebLink ? urlOrPath : 'https://github.com/sickykumar/my-operating-system-app')}&text=${encodeURIComponent(shareText)}`);
+    }
+
+    return {
+      ok: true,
+      copiedFile: Boolean(fileToCopy),
+      message: fileToCopy
+        ? 'File copied to clipboard — press Ctrl+V to paste directly!'
+        : 'Opened share target.',
+    };
+  });
+
+  // Local AI Copilot (100% localhost)
+  ipcMain.handle('localAi:getConfig', () => db.getLocalAiConfig());
+  ipcMain.handle('localAi:saveConfig', (_event, config) => db.saveLocalAiConfig(config));
+  ipcMain.handle('localAi:listModels', (_event, config) => localAi.listLocalModels(config || {}));
+  ipcMain.handle('localAi:chat', (_event, payload) => localAi.chatWithLocalAi(payload || {}));
+
+  // Duplicate Finder & Bulk Renamer
+  ipcMain.handle('fileTools:pickFolder', async () => {
+    const win = BrowserWindow.getFocusedWindow() || mainWindow;
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: 'Select Folder',
+      properties: ['openDirectory'],
+    });
+    return canceled || !filePaths?.[0] ? null : filePaths[0];
+  });
+  ipcMain.handle('fileTools:findDuplicates', (_event, folderPath) => fileTools.findDuplicates(folderPath));
+  ipcMain.handle('fileTools:trashFiles', (_event, filePaths) => fileTools.trashFiles(filePaths));
+  ipcMain.handle('fileTools:listForRename', (_event, folderPath) => fileTools.listFilesForRename(folderPath));
+  ipcMain.handle('fileTools:applyRename', (_event, ops) => fileTools.applyBulkRename(ops));
+
+  // Active App Screen-Time Tracker
+  ipcMain.handle('screenTime:getStats', (_event, days) => db.getScreenTimeStats(Number(days) || 7));
+  ipcMain.handle('screenTime:setEnabled', (_event, enabled) => db.setScreenTimeEnabled(Boolean(enabled)));
+  ipcMain.handle('screenTime:clear', () => db.clearScreenTime());
+
+  // Multi-API AI Gateway with Auto-Failover
+  ipcMain.handle('ai:listProfiles', () => db.listAiProfiles());
+  ipcMain.handle('ai:saveProfile', (_event, payload) => db.saveAiProfile(payload || {}));
+  ipcMain.handle('ai:deleteProfile', validated(validators.idSchema, (id) => db.deleteAiProfile(id)));
+  ipcMain.handle('ai:moveProfile', (_event, id, direction) => db.moveAiProfile(String(id || ''), String(direction || 'down')));
+  ipcMain.handle('ai:testProfile', async (_event, payload) => {
+    const raw = db.getRawAiProfiles();
+    const existing = payload?.id ? raw.find((p) => p.id === payload.id) : null;
+    const target = {
+      ...(existing || {}),
+      ...(payload || {}),
+      apiKey: payload?.apiKey && String(payload.apiKey).trim() ? String(payload.apiKey).trim() : (existing?.apiKey || ''),
+    };
+    return aiGateway.testProfile(target);
+  });
+  ipcMain.handle('ai:fetchModels', (_event, payload) => aiGateway.fetchModels(payload || {}));
+  ipcMain.handle('ai:chat', async (_event, payload) => {
+    const profiles = db.getRawAiProfiles();
+    const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+    return aiGateway.chatWithFailover(profiles, messages);
+  });
+
+  // App Startup Lock (Windows Hello / PIN)
+  ipcMain.handle('appLock:getStatus', async () => {
+    const settings = db.getAppLockSettings();
+    const hello = await windowsHello.checkAvailability();
+    return {
+      ...settings,
+      windowsHelloAvailable: hello.available,
+    };
+  });
+  ipcMain.handle('appLock:setEnabled', (_event, enabled) => db.saveAppLockSettings({ enabled: Boolean(enabled) }));
+  ipcMain.handle('appLock:setPin', validated(validators.vaultPinSchema, (pin) => {
+    return db.saveAppLockPinHash(windowsHello.hashPin(pin));
+  }));
+  ipcMain.handle('appLock:verifyPin', validated(validators.vaultPinSchema, (pin) => {
+    return { verified: windowsHello.verifyPinHash(pin, db.getAppLockPinHash()) };
+  }));
+  ipcMain.handle('appLock:unlockWindowsHello', () => windowsHello.requestVerification('Unlock Operating System'));
 }
+
+const IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+};
 
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'os-audio',
     privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+  },
+  {
+    scheme: 'os-vault-file',
+    privileges: { standard: true, secure: true, supportFetchAPI: true },
   },
 ]);
 
@@ -1281,6 +1610,17 @@ const AUDIO_MIME = {
 };
 
 app.whenReady().then(() => {
+  protocol.handle('os-vault-file', (request) => {
+    const reqUrl = new URL(request.url);
+    const filePath = reqUrl.searchParams.get('path') || '';
+    const ext = path.extname(filePath).toLowerCase();
+    const mime = IMAGE_MIME[ext];
+    if (!filePath || !mime || !fs.existsSync(filePath)) {
+      return new Response('Not Found', { status: 404 });
+    }
+    return net.fetch(pathToFileURL(filePath).toString());
+  });
+
   protocol.handle('os-audio', (request) => {
     const reqUrl = new URL(request.url);
     const filePath = reqUrl.searchParams.get('path') || '';
@@ -1351,6 +1691,7 @@ app.whenReady().then(() => {
   checkAutomationSchedules();
   storageAlertInterval = setInterval(checkStorageAlerts, STORAGE_ALERT_INTERVAL_MS);
   checkStorageAlerts();
+  screenTime.startTracker(15);
   quickCaptureShortcutRegistered = globalShortcut.register('CommandOrControl+Shift+Space', () => {
     showMainWindow();
     sendToRenderer('system:quick-capture');

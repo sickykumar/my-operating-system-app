@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Database, Download, Upload, ShieldCheck, Bell, Palette, Sliders, Heart, Droplets, Timer, RefreshCw, ArrowDownToLine, RotateCcw } from 'lucide-react';
+import { Database, Download, Upload, ShieldCheck, Bell, Palette, Sliders, Heart, Droplets, Timer, RefreshCw, ArrowDownToLine, RotateCcw, Lock } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { ThemeCustomizer } from '../theme-customizer';
 import { MusicSettingsPanel } from '../music-player';
@@ -32,6 +32,9 @@ export function SettingsView() {
     message: 'Ready to check for updates.',
     isPackaged: false,
   });
+  const [appLock, setAppLock] = useState({ enabled: false, hasPin: false, windowsHelloAvailable: false });
+  const [appLockPinInput, setAppLockPinInput] = useState('');
+  const [appLockMsg, setAppLockMsg] = useState('');
 
   useEffect(() => {
     loadBackups().catch((error) => setStatusMsg(`Unable to load backups: ${error.message}`));
@@ -53,6 +56,9 @@ export function SettingsView() {
     const unsubUpdater = window.osApi?.updater?.onStatus?.((info) => {
       if (info) setUpdateInfo((prev) => ({ ...prev, ...info }));
     });
+    window.osApi?.appLock?.getStatus?.().then((s) => {
+      if (s) setAppLock(s);
+    }).catch(() => {});
     return () => {
       if (typeof unsubUpdater === 'function') unsubUpdater();
     };
@@ -356,6 +362,68 @@ export function SettingsView() {
           </div>
 
           <MusicSettingsPanel />
+
+          {/* App Lock Security */}
+          <div className="glass-card rounded-2xl p-5 sm:p-6 space-y-4 md:col-span-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/25 flex items-center justify-center text-amber-300">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-white">App Startup Lock</h3>
+                  <p className="text-xs text-slate-400">
+                    Optional Windows Hello / Master PIN lock when opening Operating System
+                  </p>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={appLock.enabled}
+                  onChange={async (e) => {
+                    const nextVal = e.target.checked;
+                    if (nextVal && !appLock.windowsHelloAvailable && !appLock.hasPin) {
+                      setAppLockMsg('Set an App Lock PIN below first before enabling startup lock.');
+                      return;
+                    }
+                    const next = await window.osApi?.appLock?.setEnabled?.(nextVal);
+                    if (next) setAppLock((prev) => ({ ...prev, ...next }));
+                    setAppLockMsg(nextVal ? 'Startup App Lock enabled.' : 'Startup App Lock disabled.');
+                  }}
+                  className="accent-amber-500"
+                />
+                <span>Enable Lock</span>
+              </label>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                value={appLockPinInput}
+                onChange={(e) => setAppLockPinInput(e.target.value)}
+                placeholder={appLock.hasPin ? 'Change App Lock PIN (4+ chars)...' : 'Set App Lock PIN (4+ chars)...'}
+                className="flex-1 rounded-xl bg-white/[0.04] border border-white/10 px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  if (appLockPinInput.trim().length < 4) {
+                    setAppLockMsg('PIN must be at least 4 characters.');
+                    return;
+                  }
+                  const next = await window.osApi?.appLock?.setPin?.(appLockPinInput.trim());
+                  if (next) setAppLock((prev) => ({ ...prev, ...next }));
+                  setAppLockPinInput('');
+                  setAppLockMsg('App Lock PIN saved securely.');
+                }}
+                className="px-4 py-2 rounded-xl glass-pill text-xs font-semibold text-amber-200 hover:text-white cursor-pointer"
+              >
+                {appLock.hasPin ? 'Update PIN' : 'Save PIN'}
+              </button>
+            </div>
+            {appLockMsg && <p className="text-[11px] text-amber-200">{appLockMsg}</p>}
+          </div>
 
           {/* App Updates & Release */}
           <div className="glass-card rounded-2xl p-5 sm:p-6 space-y-4 md:col-span-2">

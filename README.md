@@ -4,7 +4,7 @@
 
 **A 3D Glassmorphic Personal Productivity Desktop Application**
 
-[![Version](https://img.shields.io/badge/version-1.0.0-38bdf8?style=for-the-badge)](https://github.com/sickykumar/my-operating-system-app/releases)
+[![Version](https://img.shields.io/badge/version-2.0.0-38bdf8?style=for-the-badge)](https://github.com/sickykumar/my-operating-system-app/releases)
 [![Electron](https://img.shields.io/badge/Electron-41-47848F?style=for-the-badge&logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://react.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-Local--First-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)

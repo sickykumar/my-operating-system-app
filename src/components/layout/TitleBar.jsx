@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Search,
   Bell,
@@ -27,9 +27,13 @@ export function TitleBar() {
   const openQuickModal = useAppStore((s) => s.openQuickModal);
   const notificationsOpen = useAppStore((s) => s.notificationsOpen);
   const setNotificationsOpen = useAppStore((s) => s.setNotificationsOpen);
+  const focusOpen = useAppStore((s) => s.focusOpen);
+  const setFocusOpen = useAppStore((s) => s.setFocusOpen);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const reminders = useAppStore((s) => s.dashboard.reminders);
   const toggleReminder = useAppStore((s) => s.toggleReminder);
+
+  const notifContainerRef = useRef(null);
 
   const [isMaximized, setIsMaximized] = useState(false);
   const [notificationHistory, setNotificationHistory] = useState([]);
@@ -62,6 +66,24 @@ export function TitleBar() {
     if (notificationsOpen) loadNotifications();
   }, [notificationsOpen, loadNotifications]);
 
+  useEffect(() => {
+    if (!notificationsOpen) return undefined;
+    const handleOutside = (event) => {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(event.target)) {
+        setNotificationsOpen(false);
+      }
+    };
+    const handleEsc = (event) => {
+      if (event.key === 'Escape') setNotificationsOpen(false);
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [notificationsOpen, setNotificationsOpen]);
+
   const markNotificationRead = async (id) => {
     try {
       await window.osApi.data.markNotificationRead(id);
@@ -73,20 +95,20 @@ export function TitleBar() {
 
   return (
     <header
-      className={`app-drag relative ${notificationsOpen ? 'z-999' : 'z-30'} flex items-center justify-between gap-1.5 sm:gap-4 px-2.5 sm:px-6 py-3 sm:py-3.5 border-b border-white/6 backdrop-blur-xl shrink-0 transition-colors duration-300`}
+      className={`app-drag relative ${notificationsOpen || focusOpen ? 'z-999' : 'z-30'} flex items-center justify-between gap-1.5 sm:gap-4 px-2.5 sm:px-6 py-3 sm:py-3.5 border-b border-white/6 backdrop-blur-xl shrink-0 transition-colors duration-300`}
       style={{ background: 'var(--os-bg-topbar)' }}
     >
       {/* Left: Mobile menu + compact brand on <1024px */}
-      <div className="app-no-drag flex items-center gap-2 lg:hidden shrink-0">
+      <div className="app-no-drag flex items-center gap-1.5 sm:gap-2 lg:hidden shrink-0">
         <button
           type="button"
           onClick={() => setMobileDrawerOpen(true)}
-          className="p-2 rounded-xl glass-pill text-slate-300 hover:text-white cursor-pointer"
+          className="p-1.5 sm:p-2 rounded-xl glass-pill text-slate-300 hover:text-white cursor-pointer"
           aria-label="Open navigation menu"
         >
           <Menu className="w-4 h-4" />
         </button>
-        <div className="hidden xs:flex sm:flex items-center gap-2">
+        <div className="hidden sm:flex items-center gap-2">
           <BrandLogo3D size={26} />
         </div>
       </div>
@@ -96,9 +118,9 @@ export function TitleBar() {
         <button
           type="button"
           onClick={() => setSearchOpen(true)}
-          className="w-full flex items-center justify-between gap-2 px-3.5 sm:px-5 py-2.5 sm:py-3 rounded-full glass-pill text-left text-xs sm:text-sm text-slate-300 hover:text-white cursor-pointer border-0 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]"
+          className="w-full flex items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-5 py-2 sm:py-3 rounded-full glass-pill text-left text-xs sm:text-sm text-slate-300 hover:text-white cursor-pointer border-0 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]"
         >
-          <span className="flex items-center gap-2 min-w-0">
+          <span className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-blue-400 shrink-0" />
             <span className="truncate hidden sm:inline">Search tasks, memories, notes, projects, vault...</span>
             <span className="truncate sm:hidden">Search...</span>
@@ -114,7 +136,7 @@ export function TitleBar() {
         <button
           type="button"
           onClick={() => setCommandCenterOpen(!commandCenterOpen)}
-          className="p-2 rounded-xl glass-pill text-slate-300 hover:text-white cursor-pointer"
+          className="hidden sm:inline-flex p-2 rounded-xl glass-pill text-slate-300 hover:text-white cursor-pointer"
           aria-label="Open Command Center"
           title="Command Center (Ctrl+Shift+P)"
         >
@@ -132,11 +154,15 @@ export function TitleBar() {
           <span className="hidden md:inline">Capture</span>
         </button>
         {/* Notifications Bell */}
-        <div className="relative">
+        <div ref={notifContainerRef} className="relative">
           <button
             type="button"
-            onClick={() => setNotificationsOpen(!notificationsOpen)}
-            className="relative p-2 rounded-xl glass-pill text-slate-300 hover:text-white cursor-pointer"
+            onClick={() => {
+              const next = !notificationsOpen;
+              if (next) setFocusOpen(false);
+              setNotificationsOpen(next);
+            }}
+            className="relative p-1.5 sm:p-2 rounded-xl glass-pill text-slate-300 hover:text-white cursor-pointer"
             aria-label="Notifications and upcoming reminders"
           >
             <Bell className="w-4 h-4" />
@@ -148,10 +174,6 @@ export function TitleBar() {
           <AnimatePresence>
             {notificationsOpen && (
               <>
-                <div
-                  className="fixed inset-0 z-40"
-                  onClick={() => setNotificationsOpen(false)}
-                />
                 <motion.div
                   initial={{ opacity: 0, y: 8, scale: 0.96 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -240,7 +262,7 @@ export function TitleBar() {
             <button
               type="button"
               onClick={() => window.osApi.window.minimize()}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              className="p-1 sm:p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
               aria-label="Minimize window"
             >
               <Minus className="w-3.5 h-3.5" />

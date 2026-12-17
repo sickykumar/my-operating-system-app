@@ -1,6 +1,6 @@
 {
   "name": "operating-system",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Operating System - Personal Productivity Desktop Application",
   "main": "electron/main.js",
   "scripts": {
@@ -8,6 +8,7 @@
     "dev:electron": "wait-on http://localhost:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .",
     "dev": "concurrently -k \"npm run dev:vite\" \"wait-on http://localhost:5173 && electron . --dev\"",
     "build": "vite build",
+    "test": "vitest run",
     "start": "npm run build && electron .",
     "rebuild": "electron-rebuild -f -w better-sqlite3",
     "pack": "npm run build && electron-builder --dir",
@@ -87,6 +88,7 @@
     "electron-builder": "^26.18.0",
     "tailwindcss": "^4.2.2",
     "vite": "^8.0.8",
+    "vitest": "^5.1.2",
     "wait-on": "^9.0.4"
   }
 }

@@ -7,6 +7,7 @@ import { getSmartDailyBriefing } from '../../utils/smartEngine';
 export function SmartFocusPopover() {
   const focusOpen = useAppStore((s) => s.focusOpen);
   const setFocusOpen = useAppStore((s) => s.setFocusOpen);
+  const setNotificationsOpen = useAppStore((s) => s.setNotificationsOpen);
   const focusPresetMinutes = useAppStore((s) => s.focusPresetMinutes);
   const tasks = useAppStore((s) => s.dashboard.tasks);
   const reminders = useAppStore((s) => s.dashboard.reminders);
@@ -20,6 +21,25 @@ export function SmartFocusPopover() {
   const [selectedTask, setSelectedTask] = useState('');
   const startedAt = useRef(null);
   const completionLogged = useRef(false);
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    if (!focusOpen) return undefined;
+    const handleOutside = (event) => {
+      if (containerRef.current && !containerRef.current.contains(event.target)) {
+        setFocusOpen(false);
+      }
+    };
+    const handleEsc = (event) => {
+      if (event.key === 'Escape') setFocusOpen(false);
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [focusOpen, setFocusOpen]);
 
   useEffect(() => {
     if (![25, 50].includes(focusPresetMinutes) || running) return;
@@ -55,10 +75,14 @@ export function SmartFocusPopover() {
   const secs = String(secondsLeft % 60).padStart(2, '0');
 
   return (
-    <div className="relative">
+    <div ref={containerRef} className="relative">
       <button
         type="button"
-        onClick={() => setFocusOpen(!focusOpen)}
+        onClick={() => {
+          const next = !focusOpen;
+          if (next) setNotificationsOpen(false);
+          setFocusOpen(next);
+        }}
         className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-semibold cursor-pointer transition-all ${
           running
             ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40'
@@ -73,7 +97,6 @@ export function SmartFocusPopover() {
       <AnimatePresence>
         {focusOpen && (
           <>
-            <div className="fixed inset-0 z-40" onClick={() => setFocusOpen(false)} />
             <motion.div
               initial={{ opacity: 0, y: 8, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}

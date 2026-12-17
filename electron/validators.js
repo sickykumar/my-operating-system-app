@@ -132,6 +132,34 @@ const ftsSearchSchema = z.object({
   saveHistory: z.boolean().optional().default(false),
 });
 
+const codeSnippetCreateSchema = z.object({
+  title: nonEmptyStr(200),
+  language: optionalStr(40).default('javascript'),
+  code: z.string().max(200000).default(''),
+  pinned: z.union([z.boolean(), z.number()]).optional(),
+});
+
+const codeSnippetUpdateSchema = codeSnippetCreateSchema.extend({
+  id: idSchema,
+});
+
+const vaultArchiveCreateSchema = z.object({
+  title: nonEmptyStr(200),
+  sourcePaths: z.array(nonEmptyStr(1000)).min(1).max(200),
+  format: z.enum(['zip', 'tgz', 'osvault']).default('zip'),
+  respectGitignore: z.boolean().optional().default(true),
+  excludeNodeModules: z.boolean().optional().default(true),
+});
+
+const vaultSecuritySettingsSchema = z.object({
+  lockEnabled: z.boolean(),
+});
+
+const vaultPinSchema = z.string().trim().min(4).max(32);
+const vaultApiPassphraseSchema = z.string().trim().min(6).max(128);
+const vaultImportPathsSchema = z.array(nonEmptyStr(1000)).min(1).max(500);
+const vaultFolderNameSchema = nonEmptyStr(120);
+
 module.exports = {
   idSchema,
   processIdSchema,
@@ -157,4 +185,12 @@ module.exports = {
   appIdSchema,
   appListRefreshSchema,
   ftsSearchSchema,
+  codeSnippetCreateSchema,
+  codeSnippetUpdateSchema,
+  vaultArchiveCreateSchema,
+  vaultSecuritySettingsSchema,
+  vaultPinSchema,
+  vaultApiPassphraseSchema,
+  vaultImportPathsSchema,
+  vaultFolderNameSchema,
 };

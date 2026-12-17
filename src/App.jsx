@@ -1,32 +1,51 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Sidebar } from './components/layout/Sidebar';
 import { TitleBar } from './components/layout/TitleBar';
 import { DashboardView } from './components/dashboard/DashboardView';
-import { TasksView } from './components/views/TasksView';
-import { ProjectsView } from './components/views/ProjectsView';
-import { MemoryView } from './components/views/MemoryView';
-import { RemindersView } from './components/views/RemindersView';
-import { VaultView } from './components/views/VaultView';
-import { SystemMonitorView } from './components/views/SystemMonitorView';
-import { BiosInfoView } from './components/views/BiosInfoView';
-import { WorkspacesView } from './components/views/WorkspacesView';
-import { AutomationsView } from './components/views/AutomationsView';
-import { WeeklyInsightsView } from './components/views/WeeklyInsightsView';
-import { AppLauncherView } from './components/views/AppLauncherView';
-import { SettingsView } from './components/views/SettingsView';
-import { QuickCreateModal } from './components/modals/QuickCreateModal';
-import { GlobalSearchModal } from './components/modals/GlobalSearchModal';
-import { CommandCenter } from './components/modals/CommandCenter';
 import { ThemeProvider } from './components/theme-customizer';
 import { AppLoadingScreen } from './components/feedback/AppLoadingScreen';
+import { AppLockScreen } from './components/feedback/AppLockScreen';
 import { useAppStore } from './store/useAppStore';
 import { useMusicStore } from './components/music-player';
+
+const lazyNamed = (loader, name) =>
+  lazy(() => loader().then((mod) => ({ default: mod[name] })));
+
+const TasksView = lazyNamed(() => import('./components/views/TasksView'), 'TasksView');
+const ProjectsView = lazyNamed(() => import('./components/views/ProjectsView'), 'ProjectsView');
+const MemoryView = lazyNamed(() => import('./components/views/MemoryView'), 'MemoryView');
+const RemindersView = lazyNamed(() => import('./components/views/RemindersView'), 'RemindersView');
+const VaultView = lazyNamed(() => import('./components/views/VaultView'), 'VaultView');
+const WorkspacesView = lazyNamed(() => import('./components/views/WorkspacesView'), 'WorkspacesView');
+const AutomationsView = lazyNamed(() => import('./components/views/AutomationsView'), 'AutomationsView');
+const WeeklyInsightsView = lazyNamed(() => import('./components/views/WeeklyInsightsView'), 'WeeklyInsightsView');
+const AppLauncherView = lazyNamed(() => import('./components/views/AppLauncherView'), 'AppLauncherView');
+const CodeEditorView = lazyNamed(() => import('./components/views/CodeEditorView'), 'CodeEditorView');
+const FileToolsView = lazyNamed(() => import('./components/views/FileToolsView'), 'FileToolsView');
+const ScreenTimeView = lazyNamed(() => import('./components/views/ScreenTimeView'), 'ScreenTimeView');
+const SystemMonitorView = lazyNamed(() => import('./components/views/SystemMonitorView'), 'SystemMonitorView');
+const BiosInfoView = lazyNamed(() => import('./components/views/BiosInfoView'), 'BiosInfoView');
+const SettingsView = lazyNamed(() => import('./components/views/SettingsView'), 'SettingsView');
+
+const QuickCreateModal = lazyNamed(() => import('./components/modals/QuickCreateModal'), 'QuickCreateModal');
+const GlobalSearchModal = lazyNamed(() => import('./components/modals/GlobalSearchModal'), 'GlobalSearchModal');
+const CommandCenter = lazyNamed(() => import('./components/modals/CommandCenter'), 'CommandCenter');
+
+function ViewFallback() {
+  return (
+    <div className="glass-card rounded-2xl p-8 flex items-center justify-center min-h-[240px] text-xs text-slate-400">
+      Loading view...
+    </div>
+  );
+}
 
 export default function App() {
   const activeNav = useAppStore((s) => s.activeNav);
   const isLoading = useAppStore((s) => s.loading);
   const [minimumLoadingElapsed, setMinimumLoadingElapsed] = useState(false);
+  const [appLockStatus, setAppLockStatus] = useState({ enabled: false, hasPin: false, windowsHelloAvailable: false });
+  const [appUnlocked, setAppUnlocked] = useState(true);
   const loadDashboard = useAppStore((s) => s.loadDashboard);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const openQuickModal = useAppStore((s) => s.openQuickModal);
@@ -37,6 +56,12 @@ export default function App() {
   useEffect(() => {
     loadDashboard();
     hydrateMusic();
+    window.osApi?.appLock?.getStatus?.().then((status) => {
+      if (status) {
+        setAppLockStatus(status);
+        if (status.enabled) setAppUnlocked(false);
+      }
+    }).catch(() => {});
   }, [loadDashboard, hydrateMusic]);
 
   useEffect(() => {
@@ -68,6 +93,13 @@ export default function App() {
         return <RemindersView />;
       case 'vault':
         return <VaultView />;
+      case 'code-editor':
+      case 'ai-assistant':
+        return <CodeEditorView />;
+      case 'file-tools':
+        return <FileToolsView />;
+      case 'screen-time':
+        return <ScreenTimeView />;
       case 'workspaces':
         return <WorkspacesView />;
       case 'automations':
@@ -90,7 +122,9 @@ export default function App() {
 
   return (
     <ThemeProvider>
-      {isLoading || !minimumLoadingElapsed ? <AppLoadingScreen /> : (
+      {isLoading || !minimumLoadingElapsed ? <AppLoadingScreen /> : !appUnlocked ? (
+        <AppLockScreen status={appLockStatus} onUnlocked={() => setAppUnlocked(true)} />
+      ) : (
         <div
           className="relative flex h-screen w-screen overflow-hidden transition-all duration-500"
           style={{
@@ -133,7 +167,9 @@ export default function App() {
                     transition={{ duration: 0.18 }}
                     className="lg:h-full"
                   >
-                    {renderView()}
+                    <Suspense fallback={<ViewFallback />}>
+                      {renderView()}
+                    </Suspense>
                   </motion.div>
                 </AnimatePresence>
               </div>
@@ -141,9 +177,11 @@ export default function App() {
           </div>
 
           {/* Modals */}
-          <QuickCreateModal />
-          <GlobalSearchModal />
-          <CommandCenter open={commandCenterOpen} onOpenChange={setCommandCenterOpen} />
+          <Suspense fallback={null}>
+            <QuickCreateModal />
+            <GlobalSearchModal />
+            <CommandCenter open={commandCenterOpen} onOpenChange={setCommandCenterOpen} />
+          </Suspense>
         </div>
       )}
     </ThemeProvider>

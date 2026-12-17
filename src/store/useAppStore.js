@@ -191,8 +191,17 @@ export const useAppStore = create((set) => ({
     const data = await getApi()?.data?.createVaultItem(payload);
     if (data) set({ dashboard: data, quickModal: null });
   },
+  importVaultPaths: async (paths) => {
+    const result = await getApi()?.data?.importVaultPaths?.(paths);
+    if (result?.dashboard) set({ dashboard: result.dashboard });
+    return result;
+  },
   deleteVaultItem: async (id) => {
     const data = await getApi()?.data?.deleteVaultItem(id);
+    if (data) set({ dashboard: data });
+  },
+  deleteVaultFolder: async (folderName) => {
+    const data = await getApi()?.data?.deleteVaultFolder?.(folderName);
     if (data) set({ dashboard: data });
   },
   openVaultItem: async (id) => {
